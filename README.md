@@ -19,7 +19,7 @@ Automating updates means accepting that an upstream change lands on your system
 without anyone reviewing it first. The following outcomes have all been observed
 on real TrueNAS installations:
 
-- **Application data loss or corruption.** A major update can migrate a database
+- **Application data loss or corruption.** An update can migrate a database
   schema irreversibly, or start from an empty configuration if the migration
   fails partway through.
 - **Broken configuration.** A new version may rename, move, or drop options; the
@@ -28,9 +28,9 @@ on real TrueNAS installations:
   intervene — potentially for days.
 - **Cascading failures.** One app going down can take others with it: DNS,
   reverse proxy, shared database, central authentication.
-- **Unpredictable version jumps in phase 2.** Images tagged `latest` announce no
-  version number. You can cross a major release and its breaking changes with no
-  warning whatsoever.
+- **Breaking changes within a major version.** A minor or patch release can
+  still change behavior or data formats. Catalog release notes are not a
+  reliable, standardized breaking-change indicator.
 - **Incomplete rollback.** `app.rollback` restores the application version, **not
   the data** the new version has already migrated.
 
@@ -63,15 +63,20 @@ it in `EXCLUDE` and handle it by hand.
 
 Each cycle runs in three distinct phases.
 
-**Phase 1 — `app.upgrade`.** Applications for which the TrueNAS catalog reports
-a newer version (`upgrade_available`) are upgraded to `latest`. Versions before
-and after are logged.
+**Phase 1 — `app.upgrade`.** For applications with a newer catalog version, the
+script asks TrueNAS for available versions and selects the newest release in the
+installed major version. It skips a major-version jump and skips a selected
+release when its catalog notes explicitly label breaking changes. These skips
+are sent as notifications.
 
 **Phase 2 — `app.pull_images`.** Applications whose upstream Docker image has
 changed without a catalog version bump (`image_updates_available`, typically
-`latest` tags) get their images pulled and the app redeployed. Apps already
-handled in phase 1 are skipped, since upgrading pulled their images anyway. Set
-`PULL_IMAGES=false` to disable this phase.
+`latest` tags) can have their images pulled and the app redeployed. Image tags
+do not reliably expose a semantic version or breaking-change status, so this
+phase is disabled by default. Skipped image updates are reported. Set
+`PULL_IMAGES=true` only if you accept that this phase cannot enforce the
+major-version limit. Apps already handled in phase 1 are skipped, since
+upgrading pulled their images anyway.
 
 Afterwards the script waits for the affected containers to settle, then compares
 the state of **every** application against the snapshot taken at the start of the
@@ -126,8 +131,9 @@ Confirm your version exposes the methods used here:
 midclt call core.get_methods | jq -r 'keys[] | select(startswith("app."))'
 ```
 
-`app.query`, `app.upgrade`, `app.pull_images`, `app.outdated_docker_images`,
-`app.rollback` and `app.rollback_versions` should all be listed.
+`app.query`, `app.upgrade`, `app.upgrade_summary`, `app.pull_images`,
+`app.outdated_docker_images`, `app.rollback` and `app.rollback_versions` should
+all be listed.
 
 ---
 
@@ -217,7 +223,7 @@ EXCLUDE_LIST="stalwart nextcloud" /mnt/tank/scripts/truenas-app-updates.sh
 | `RETRY_DELAY` | `180` | Seconds to wait before each of those tries. |
 | `RESTART_ON_FAILURE` | `true` | Restart an app that was `RUNNING` when its update failed and left it `STOPPED`. |
 | `SKIP_STOPPED` | `true` | Leave apps in `STOPPED` state alone — they are probably stopped on purpose. |
-| `PULL_IMAGES` | `true` | Enables phase 2. Set to `false` to handle catalog versions only. |
+| `PULL_IMAGES` | `false` | Enables phase 2. Image-only updates cannot be checked for major or breaking changes; skipped candidates are reported. |
 | `CLEANUP_IMAGES` | `true` | Enables phase 3: remove old Docker images at the end of the cycle. |
 | `KEEP_IMAGE_VERSIONS` | `2` | Images kept per repository by phase 3: the current one and the previous ones. Must be a positive integer. |
 | `EXCLUDE` | `()` | Apps never to touch, e.g. `EXCLUDE=(stalwart nextcloud)`. File only. |
@@ -269,6 +275,11 @@ minute margin.
 ## Cron job
 
 In the UI: **System → Advanced → Cron Jobs → Add**.
+
+This is the persistent, recurring setup: TrueNAS saves the cron task and runs it
+on the schedule (including after reboots) until you disable or delete the task.
+The script runs to completion on each scheduled cycle; it does not need to stay
+open in a terminal or run as a background daemon.
 
 | Field | Value |
 |---|---|
@@ -351,6 +362,13 @@ the better path in that case.
 
 - Updates are **sequential**. On a large deployment with big images a cycle can
   run long; that is what `GLOBAL_BUDGET` is for.
+- Major-version comparison requires standard `major.minor.patch` versions. If
+  TrueNAS cannot provide the available-version details or a version cannot be
+  parsed, the app is skipped and a notification is sent.
+- Breaking changes are only detected when the catalog release notes explicitly
+  label them. Other breaking changes, including changes in image-only updates,
+  cannot be reliably detected; keep `PULL_IMAGES=false` unless you accept that
+  risk.
 - Settling only waits for the `DEPLOYING` state to clear. An app crash-looping
   may be observed as `RUNNING` at check time and slip through.
 - No application-level health check: the script verifies the container is

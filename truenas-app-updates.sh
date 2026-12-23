@@ -3,7 +3,7 @@
 # Automated application updates for TrueNAS SCALE (24.10+, Docker apps).
 #
 #   Phase 1 — app.upgrade      : new catalog versions
-#   Phase 2 — app.pull_images  : newer Docker images at the same version
+#   Phase 2 — app.pull_images  : newer Docker images at the same version (opt-in)
 #
 # stdout  = summary intended for the cron job's email (empty = no email sent).
 # Details = $LOGFILE and journald (journalctl -t truenas-app-updates).
@@ -98,7 +98,7 @@ SETTLE_INTERVAL=10
 LOG_MAX_BYTES=$((5 * 1024 * 1024))
 SNAPSHOT_HOSTPATHS=false      # ZFS snapshot of host paths before each upgrade
 SKIP_STOPPED=true             # do not wake up deliberately stopped apps
-PULL_IMAGES=true              # phase 2: refresh images ("latest" tags)
+PULL_IMAGES=false             # phase 2 has no reliable version metadata; opt in explicitly
 GLOBAL_BUDGET=14400           # 4 h ceiling for the whole cycle
 APP_PAUSE=30                  # seconds to wait after each app, to ease registry rate limits
 RETRY_ATTEMPTS=3              # extra tries when the registry answers "rate limit"
@@ -253,6 +253,67 @@ query_all() {
 field_of() { # $1 = json, $2 = app name, $3 = field
     printf '%s' "$1" | jq -r --arg a "$2" --arg f "$3" \
         '(.[] | select(.name == $a) | .[$f]) // "?"'
+}
+
+version_major() {
+    [[ "$1" =~ ^[vV]?([0-9]+)\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}"
+}
+
+# Sets SAFE_VERSION for an app or reports why it cannot be safely selected.
+select_safe_version() {
+    local app=$1 current=$2 current_major summary latest latest_major changelog
+    local candidate
+    local -a compatible=() available=()
+
+    SAFE_VERSION=""
+    if ! current_major=$(version_major "$current"); then
+        log WARN "$app — skipped; cannot determine the current major version from '$current'"
+        return 1
+    fi
+
+    if ! summary=$(timeout 120 midclt call app.upgrade_summary "$app" \
+        '{"app_version":"latest"}' 2>>"$LOGFILE"); then
+        log WARN "$app — skipped; TrueNAS could not provide version details needed to prevent a major upgrade"
+        return 1
+    fi
+
+    latest=$(printf '%s' "$summary" | jq -r '.latest_version // empty' 2>/dev/null)
+    if ! latest_major=$(version_major "$latest"); then
+        log WARN "$app — skipped; cannot determine the major version of latest '$latest'"
+        return 1
+    fi
+
+    if [ "$current_major" = "$latest_major" ]; then
+        SAFE_VERSION=$latest
+    else
+        mapfile -t available < <(printf '%s' "$summary" |
+            jq -r '.available_versions_for_upgrade[]?.version // empty' 2>/dev/null)
+        for candidate in "${available[@]}"; do
+            [ "$(version_major "$candidate" 2>/dev/null)" = "$current_major" ] &&
+                compatible+=("$candidate")
+        done
+        if [ "${#compatible[@]}" -eq 0 ]; then
+            log WARN "$app — major upgrade skipped ($current -> $latest); no newer version in major $current_major is available"
+            return 1
+        fi
+        SAFE_VERSION=$(printf '%s\n' "${compatible[@]}" | sort -V | tail -n 1)
+        log WARN "$app — major upgrade to $latest skipped; will only consider $SAFE_VERSION from major $current_major"
+        if ! summary=$(timeout 120 midclt call app.upgrade_summary "$app" \
+            "{\"app_version\":\"$SAFE_VERSION\"}" 2>>"$LOGFILE"); then
+            log WARN "$app — skipped $SAFE_VERSION; could not retrieve its release notes"
+            SAFE_VERSION=""
+            return 1
+        fi
+    fi
+
+    changelog=$(printf '%s' "$summary" | jq -r '.changelog // ""' 2>/dev/null)
+    if printf '%s' "$changelog" | grep -Eiq '(^|[^[:alpha:]-])breaking([[:space:]_-]+changes?|[[:space:]]*:)'; then
+        log WARN "$app — skipped $SAFE_VERSION; its catalog release notes explicitly flag breaking changes"
+        SAFE_VERSION=""
+        return 1
+    fi
+    return 0
 }
 
 # Filter candidates. Runs in the current shell (never in a subshell) so that
@@ -413,7 +474,7 @@ while IFS=$'\t' read -r name state ver; do
     STATE_BEFORE["$name"]=$state
     VER_BEFORE["$name"]=$ver
 done < <(printf '%s' "$BEFORE" |
-    jq -r '.[] | [.name, .state, (.human_version // .version // "?")] | @tsv')
+    jq -r '.[] | [.name, .state, (.version // .human_version // "?")] | @tsv')
 
 TOUCHED=()
 
@@ -434,16 +495,19 @@ for app in ${APPS[@]+"${APPS[@]}"}; do
         break
     fi
     before=${VER_BEFORE[$app]:-?}
-
-    if [ "$DRY_RUN" = true ]; then
-        log WARN "$app would be upgraded from $before to latest"
+    if ! select_safe_version "$app" "$before"; then
         continue
     fi
 
-    log INFO "Upgrading $app (current version $before)"
+    if [ "$DRY_RUN" = true ]; then
+        log WARN "$app would be upgraded from $before to $SAFE_VERSION"
+        continue
+    fi
+
+    log INFO "Upgrading $app (current version $before, target $SAFE_VERSION)"
     timeout "$UPGRADE_TIMEOUT" \
         midclt call --job app.upgrade "$app" \
-        "{\"app_version\":\"latest\",\"snapshot_hostpaths\":$SNAPSHOT_HOSTPATHS}" \
+        "{\"app_version\":\"$SAFE_VERSION\",\"snapshot_hostpaths\":$SNAPSHOT_HOSTPATHS}" \
         >/dev/null 2>"$JOB_ERR"
     rc=$?
     cat "$JOB_ERR" >>"$LOGFILE"
@@ -524,6 +588,20 @@ if [ "$PULL_IMAGES" = true ]; then
         fi
         sleep "$APP_PAUSE"
     done
+else
+    mapfile -t ALL_IMG < <(printf '%s' "$BEFORE" |
+        jq -r '.[] | select(.image_updates_available == true) | .name')
+    for app in ${ALL_IMG[@]+"${ALL_IMG[@]}"}; do
+        already_done=false
+        for upgraded in ${UPGRADED[@]+"${UPGRADED[@]}"}; do
+            [ "$app" = "$upgraded" ] && already_done=true
+        done
+        [ "$already_done" = true ] || IMG_CANDIDATES+=("$app")
+    done
+    filter_apps ${IMG_CANDIDATES[@]+"${IMG_CANDIDATES[@]}"}
+    for app in ${SELECTED[@]+"${SELECTED[@]}"}; do
+        log WARN "$app — image update skipped; its version cannot be checked for major or breaking changes (set PULL_IMAGES=true to opt in)"
+    done
 fi
 
 # ------------------------------------------------------------------- dry run stops here
@@ -576,7 +654,8 @@ fi
 # ------------------------------------------------------------------- versions
 if [ "${#UPGRADED[@]}" -gt 0 ]; then
     for app in "${UPGRADED[@]}"; do
-        after_ver=$(field_of "$AFTER" "$app" human_version)
+        after_ver=$(printf '%s' "$AFTER" |
+            jq -r --arg a "$app" '.[] | select(.name == $a) | (.version // .human_version // "?")')
         if [ "$after_ver" = "${VER_BEFORE[$app]:-?}" ]; then
             log WARN "$app — job succeeded but the version did not change (${after_ver})"
         else
