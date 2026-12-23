@@ -284,27 +284,29 @@ select_safe_version() {
         return 1
     fi
 
-    if [ "$current_major" = "$latest_major" ]; then
-        SAFE_VERSION=$latest
-    else
-        mapfile -t available < <(printf '%s' "$summary" |
-            jq -r '.available_versions_for_upgrade[]?.version // empty' 2>/dev/null)
-        for candidate in "${available[@]}"; do
-            [ "$(version_major "$candidate" 2>/dev/null)" = "$current_major" ] &&
-                compatible+=("$candidate")
-        done
-        if [ "${#compatible[@]}" -eq 0 ]; then
+    mapfile -t available < <(printf '%s' "$summary" |
+        jq -r '.available_versions_for_upgrade[]?.version // empty' 2>/dev/null)
+    for candidate in "${available[@]}"; do
+        [ "$(version_major "$candidate" 2>/dev/null)" = "$current_major" ] &&
+            compatible+=("$candidate")
+    done
+    if [ "${#compatible[@]}" -eq 0 ]; then
+        if [ "$current_major" != "$latest_major" ]; then
             log WARN "$app — major upgrade skipped ($current -> $latest); no newer version in major $current_major is available"
-            return 1
+        else
+            log WARN "$app — skipped; no newer version in major $current_major is available (catalog latest: $latest)"
         fi
-        SAFE_VERSION=$(printf '%s\n' "${compatible[@]}" | sort -V | tail -n 1)
+        return 1
+    fi
+    SAFE_VERSION=$(printf '%s\n' "${compatible[@]}" | sort -V | tail -n 1)
+    if [ "$current_major" != "$latest_major" ]; then
         log WARN "$app — major upgrade to $latest skipped; will only consider $SAFE_VERSION from major $current_major"
-        if ! summary=$(timeout 120 midclt call app.upgrade_summary "$app" \
-            "{\"app_version\":\"$SAFE_VERSION\"}" 2>>"$LOGFILE"); then
-            log WARN "$app — skipped $SAFE_VERSION; could not retrieve its release notes"
-            SAFE_VERSION=""
-            return 1
-        fi
+    fi
+    if ! summary=$(timeout 120 midclt call app.upgrade_summary "$app" \
+        "{\"app_version\":\"$SAFE_VERSION\"}" 2>>"$LOGFILE"); then
+        log WARN "$app — skipped $SAFE_VERSION; could not retrieve its release notes"
+        SAFE_VERSION=""
+        return 1
     fi
 
     changelog=$(printf '%s' "$summary" | jq -r '.changelog // ""' 2>/dev/null)
